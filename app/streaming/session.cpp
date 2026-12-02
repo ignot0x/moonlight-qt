@@ -63,6 +63,11 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clSetAdaptiveTriggers
 };
 
+// Dynamic resolution: how long the window size must be stable before we reconnect
+#define DYNRES_DEBOUNCE_MS 750
+#define DYNRES_MIN_WIDTH 320
+#define DYNRES_MIN_HEIGHT 200
+
 Session* Session::s_ActiveSession;
 QSemaphore Session::s_ActiveSessionSemaphore(1);
 
@@ -580,6 +585,10 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
       m_AsyncConnectionSuccess(false),
+      m_ForceResume(false),
+      m_ForceLaunch(false),
+      m_DynResPending(false),
+      m_DynResLastChangeTicks(0),
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
       m_AudioRenderer(nullptr),
@@ -1611,7 +1620,9 @@ bool Session::startConnectionAsync()
 
     try {
         NvHTTP http(m_Computer);
-        http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
+        // NB: m_ForceResume is set when reconnecting for a dynamic resolution change,
+        // since m_Computer->currentGameId may not have been refreshed yet.
+        http.startApp((!m_ForceLaunch && (m_ForceResume || m_Computer->currentGameId != 0)) ? "resume" : "launch",
                       m_Computer->isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
                       enableGameOptimizations,
@@ -1775,6 +1786,124 @@ void Session::interrupt()
     event.type = SDL_QUIT;
     event.quit.timestamp = SDL_GetTicks();
     SDL_PushEvent(&event);
+}
+
+bool Session::getDynamicResolutionTarget(int& width, int& height)
+{
+    Uint32 flags = SDL_GetWindowFlags(m_Window);
+
+    // Don't resize the stream while minimized or in exclusive full-screen
+    // (where we switch the display mode to match the stream instead).
+    if (flags & SDL_WINDOW_MINIMIZED) {
+        return false;
+    }
+    if ((flags & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN) {
+        return false;
+    }
+
+    // Use the drawable size in pixels so the stream maps 1:1 onto the
+    // window on high-DPI (Retina) displays.
+    SDL_GetWindowSizeInPixels(m_Window, &width, &height);
+
+    // Keep the aspect ratio while capping to what encoders can handle
+    const int maxDim = (m_StreamConfig.supportedVideoFormats & ~VIDEO_FORMAT_MASK_H264) ? 8192 : 4096;
+    if (width > maxDim || height > maxDim) {
+        double scale = qMin((double)maxDim / width, (double)maxDim / height);
+        width = (int)(width * scale);
+        height = (int)(height * scale);
+    }
+
+    // Video encoders need even dimensions
+    width &= ~1;
+    height &= ~1;
+
+    // Ignore absurdly small windows (e.g. mid-animation)
+    if (width < DYNRES_MIN_WIDTH || height < DYNRES_MIN_HEIGHT) {
+        return false;
+    }
+
+    return true;
+}
+
+bool Session::reconnectWithResolution(int width, int height)
+{
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Dynamic resolution: reconnecting at %dx%d (was %dx%d)",
+                width, height, m_StreamConfig.width, m_StreamConfig.height);
+
+    // Make sure nothing stays pressed on the host while we're disconnected
+    m_InputHandler->raiseAllKeys();
+
+    // The decoder must be destroyed before LiStopConnection()
+    SDL_LockMutex(m_DecoderLock);
+    delete m_VideoDecoder;
+    m_VideoDecoder = nullptr;
+    SDL_UnlockMutex(m_DecoderLock);
+
+    LiStopConnection();
+
+    m_StreamConfig.width = width;
+    m_StreamConfig.height = height;
+    m_InputHandler->setStreamDimensions(width, height);
+
+    // Apollo only (re)configures its virtual display when an app is launched,
+    // not on resume. For the Desktop app, quitting and relaunching is harmless
+    // (windows on the host stay open), so do that to get a virtual display that
+    // matches the window. Other apps (games) are resumed to avoid killing them;
+    // the host display keeps its old mode and the picture is scaled.
+    bool relaunch = m_App.name.compare("Desktop", Qt::CaseInsensitive) == 0;
+    m_ForceLaunch = relaunch;
+    m_ForceResume = !relaunch;
+
+    // LiStartConnection() fills in placeholder callbacks in the structs we pass it,
+    // which makes a pull renderer's (null) submitDecodeUnit non-null afterwards.
+    // Restore it, otherwise the next LiStartConnection() rejects the config.
+    if (m_VideoCallbacks.capabilities & CAPABILITY_PULL_RENDERER) {
+        m_VideoCallbacks.submitDecodeUnit = nullptr;
+    }
+
+    // Reconnect on a worker thread (startConnectionAsync() does blocking network I/O)
+    // while still pumping OS events so the window stays responsive.
+    m_AsyncConnectionSuccess = false;
+    QThread* thread = QThread::create([this, relaunch]() {
+        if (relaunch) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Dynamic resolution: relaunching '%s' so the host display is recreated",
+                        qPrintable(m_App.name));
+            try {
+                NvHTTP http(m_Computer);
+                http.quitApp();
+            } catch (const GfeHttpResponseException& e) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Dynamic resolution: quit failed: %s",
+                            qPrintable(e.toQString()));
+            } catch (const QtNetworkReplyException& e) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Dynamic resolution: quit failed: %s",
+                            qPrintable(e.toQString()));
+            }
+        }
+        m_AsyncConnectionSuccess = startConnectionAsync();
+    });
+    thread->setObjectName("Async Conn Restart");
+    thread->start();
+    while (!thread->wait(10)) {
+        SDL_PumpEvents();
+    }
+    delete thread;
+
+    if (!m_AsyncConnectionSuccess) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "Dynamic resolution: reconnect failed");
+        // Don't quit the host app after a failed reconnect
+        m_UnexpectedTermination = true;
+        return false;
+    }
+
+    // Create a decoder for the new stream through the regular renderer reset path
+    SDL_Event resetEvent = {};
+    resetEvent.type = SDL_RENDER_DEVICE_RESET;
+    SDL_PushEvent(&resetEvent);
+
+    return true;
 }
 
 void Session::exec()
@@ -1964,6 +2093,20 @@ void Session::exec()
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
     for (;;) {
+        // Dynamic resolution: once the user has stopped resizing for a moment,
+        // reconnect so the host renders at the new window size.
+        if (m_DynResPending && SDL_GetTicks() - m_DynResLastChangeTicks >= DYNRES_DEBOUNCE_MS) {
+            m_DynResPending = false;
+
+            int targetWidth, targetHeight;
+            if (getDynamicResolutionTarget(targetWidth, targetHeight) &&
+                    (targetWidth != m_StreamConfig.width || targetHeight != m_StreamConfig.height)) {
+                if (!reconnectWithResolution(targetWidth, targetHeight)) {
+                    goto DispatchDeferredCleanup;
+                }
+            }
+        }
+
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -1974,7 +2117,7 @@ void Session::exec()
         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
-        if (!SDL_WaitEventTimeout(&event, 1000)) {
+        if (!SDL_WaitEventTimeout(&event, m_DynResPending ? 50 : 1000)) {
             presence.runCallbacks();
             continue;
         }
@@ -2058,6 +2201,15 @@ void Session::exec()
                 break;
             case SDL_WINDOWEVENT_LEAVE:
                 m_InputHandler->notifyMouseLeave();
+                break;
+            case SDL_WINDOWEVENT_SIZE_CHANGED:
+            case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+                // Window size (or pixel density) changed. Wait for the resize to
+                // settle before reconnecting at the new resolution.
+                if (m_Preferences->dynamicResolution) {
+                    m_DynResPending = true;
+                    m_DynResLastChangeTicks = SDL_GetTicks();
+                }
                 break;
             }
 

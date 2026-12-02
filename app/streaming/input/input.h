@@ -152,6 +152,12 @@ public:
 
     void updatePointerRegionLock();
 
+    void setStreamDimensions(int streamWidth, int streamHeight)
+    {
+        m_StreamWidth = streamWidth;
+        m_StreamHeight = streamHeight;
+    }
+
     static
     QString getUnmappedGamepads();
 

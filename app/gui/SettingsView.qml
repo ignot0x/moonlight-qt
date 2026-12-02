@@ -965,6 +965,23 @@ Flickable {
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Mutes Moonlight's audio when you Alt+Tab out of the stream or click on a different window.")
                 }
+
+                CheckBox {
+                    id: dynamicResolutionCheck
+                    width: parent.width
+                    text: qsTr("Match stream resolution to window size")
+                    font.pointSize: 12
+                    visible: SystemProperties.hasDesktopEnvironment
+                    checked: StreamingPreferences.dynamicResolution
+                    onCheckedChanged: {
+                        StreamingPreferences.dynamicResolution = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 5000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("When the streaming window is resized, Moonlight briefly reconnects so the host renders at the new window size. Works best with Apollo's virtual display.")
+                }
             }
         }
 

@@ -148,6 +148,13 @@ private:
 
     bool startConnectionAsync();
 
+    // Dynamic resolution: compute the stream size that matches the window
+    bool getDynamicResolutionTarget(int& width, int& height);
+
+    // Dynamic resolution: tear down the connection and reconnect at a new size
+    // while keeping the streaming window open
+    bool reconnectWithResolution(int width, int height);
+
     bool validateLaunch(SDL_Window* testWindow);
 
     void emitLaunchWarning(QString text);
@@ -266,6 +273,12 @@ private:
     bool m_ShouldExit;
 
     bool m_AsyncConnectionSuccess;
+
+    // Dynamic resolution state
+    bool m_ForceResume;
+    bool m_ForceLaunch;
+    bool m_DynResPending;
+    Uint32 m_DynResLastChangeTicks;
     int m_PortTestResults;
 
     int m_ActiveVideoFormat;
